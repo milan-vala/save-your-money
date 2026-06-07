@@ -1,5 +1,6 @@
 import { API } from "@src/utils/http-client";
 import type {
+  ConfirmInstallmentPaymentPayload,
   CreateLoanAccountPayload,
   CreateLoanAccountResponse,
   LoanAccountDetailsResponse,
@@ -31,4 +32,17 @@ export async function getLoanAccountById(
   id: string
 ): Promise<LoanAccountDetailsResponse> {
   return API.GET<LoanAccountDetailsResponse>(`/api/loan-accounts/${id}`);
+}
+
+export async function confirmInstallmentPayment(
+  id: string,
+  payload: ConfirmInstallmentPaymentPayload
+): Promise<LoanAccountDetailsResponse> {
+  return API.PATCH<LoanAccountDetailsResponse>(
+    `/api/loan-accounts/${id}/installment-payment`,
+    {
+      installment_number: payload.installmentNumber,
+      paid: payload.paid,
+    }
+  );
 }
