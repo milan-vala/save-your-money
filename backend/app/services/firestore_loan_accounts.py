@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from firebase_admin import firestore
@@ -66,4 +67,35 @@ def get_loan_account_for_user(*, user_id: str, loan_account_id: str) -> dict[str
 
     result: dict[str, object] = {"id": cast(str, getattr(snapshot_any, "id"))}
     result.update(data)
+    return result
+
+
+def update_loan_account_for_user(
+    *,
+    user_id: str,
+    loan_account_id: str,
+    patch: dict[str, object],
+) -> dict[str, object]:
+    if not firebase_app_ready():
+        raise FirestoreUnavailableError("Firebase is not configured")
+    db = firestore.client()
+    ref = db.collection("loanAccounts").document(loan_account_id)
+    snapshot_any = cast(Any, ref.get())
+    if not cast(bool, getattr(snapshot_any, "exists", False)):
+        raise LoanAccountNotFoundError("Loan account not found")
+
+    data = cast(dict[str, object], getattr(snapshot_any, "to_dict")() or {})
+    if data.get("userId") != user_id:
+        raise LoanAccountNotFoundError("Loan account not found")
+
+    patch_with_timestamp = {
+        **patch,
+        "updatedAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+    }
+    ref.update(patch_with_timestamp)
+
+    refreshed_any = cast(Any, ref.get())
+    refreshed_data = cast(dict[str, object], getattr(refreshed_any, "to_dict")() or {})
+    result: dict[str, object] = {"id": cast(str, getattr(refreshed_any, "id"))}
+    result.update(refreshed_data)
     return result

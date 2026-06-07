@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from calendar import monthrange
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -190,34 +189,93 @@ def _normalize_amortization_rows(rows: list[dict[str, Any]]) -> list[Amortizatio
     )
 
 
+def _parse_installment_confirmations(raw: Any) -> dict[int, bool]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[int, bool] = {}
+    for key, value in raw.items():
+        if not isinstance(value, bool):
+            continue
+        try:
+            parsed[int(str(key).strip())] = value
+        except ValueError:
+            continue
+    return parsed
+
+
+def _resolve_installment_paid(
+    row: AmortizationRow,
+    *,
+    installment_confirmations: dict[int, bool],
+    monthly_due_date: int,
+    current_month_emi_paid: bool,
+    today: date,
+) -> bool:
+    installment_number = row.installment_number
+    if installment_number is not None and installment_number in installment_confirmations:
+        return installment_confirmations[installment_number]
+
+    if row.due_date:
+        if row.due_date < today:
+            return True
+        if row.due_date == today and current_month_emi_paid:
+            return True
+        return False
+
+    return False
+
+
+def _count_paid_installments(
+    rows: list[AmortizationRow],
+    *,
+    installment_confirmations: dict[int, bool],
+    monthly_due_date: int,
+    current_month_emi_paid: bool,
+    today: date,
+) -> int:
+    paid_count = 0
+    for row in rows:
+        if _resolve_installment_paid(
+            row,
+            installment_confirmations=installment_confirmations,
+            monthly_due_date=monthly_due_date,
+            current_month_emi_paid=current_month_emi_paid,
+            today=today,
+        ):
+            paid_count += 1
+        else:
+            break
+    return min(max(paid_count, 0), len(rows))
+
+
+def is_current_cycle_installment(
+    row: AmortizationRow,
+    *,
+    today: date,
+) -> bool:
+    if row.due_date is None:
+        return False
+    return row.due_date.year == today.year and row.due_date.month == today.month
+
+
 def _calculate_metrics(
     extraction: LoanExtraction,
     *,
     monthly_due_date: int,
     current_month_emi_paid: bool,
+    installment_confirmations: dict[int, bool] | None = None,
+    today: date | None = None,
 ) -> LoanComputedMetrics:
-    today = date.today()
+    today = today or date.today()
     rows = extraction.amortization_schedule
-    due_day = min(max(monthly_due_date, 1), monthrange(today.year, today.month)[1])
-    current_cycle_due_date = date(today.year, today.month, due_day)
-    # Count how many installments are due based on the requested due-cycle logic.
-    paid_count = 0
-    for row in rows:
-        if row.due_date:
-            if row.due_date < current_cycle_due_date or (
-                row.due_date == current_cycle_due_date and current_month_emi_paid
-            ):
-                paid_count += 1
-            else:
-                break
-        else:
-            # Fallback when due_date is missing in extracted schedule rows.
-            if row.installment_number and row.installment_number <= paid_count + 1:
-                paid_count += 1
-            else:
-                break
-
-    paid_count = min(max(paid_count, 0), len(rows))
+    confirmations = installment_confirmations or {}
+    paid_count = _count_paid_installments(
+        rows,
+        installment_confirmations=confirmations,
+        monthly_due_date=monthly_due_date,
+        current_month_emi_paid=current_month_emi_paid,
+        today=today,
+    )
     paid_rows = rows[:paid_count]
     remaining_rows = rows[paid_count:]
 
@@ -255,10 +313,14 @@ def _calculate_metrics(
     savings_on_foreclosure = total_remaining - foreclosure_total
 
     assumptions = [
-        "Installment classification is based on due-cycle rules using monthly_due_date and current_month_emi_paid.",
+        "Installment classification uses user confirmations when present, otherwise marks installments paid once their due_date has passed (or on due_date when current_month_emi_paid is set).",
         "Rows are treated as schedule-ordered; paid installments are counted sequentially from the start.",
         "Processing fee is treated as one-time upfront paid fee.",
     ]
+    if confirmations:
+        assumptions.append(
+            "Some installment statuses were confirmed manually by the user."
+        )
     if foreclosure_rate == 3.0 and extraction.loan_details.foreclosure_charge_rate is None:
         assumptions.append("Foreclosure charge rate missing in documents; applied fallback of 3.0%.")
     if any(row.balance_after_payment is None for row in rows):
@@ -286,6 +348,76 @@ def _calculate_metrics(
         estimated_savings_on_foreclosure=round(savings_on_foreclosure, 2),
         assumptions=assumptions,
     )
+
+
+def _parse_stored_extraction(analysis: dict[str, Any]) -> LoanExtraction:
+    extraction_raw = analysis.get("extraction")
+    if not isinstance(extraction_raw, dict):
+        raise LoanAnalysisError("Missing extraction on loan account")
+
+    loan_details_raw = extraction_raw.get("loan_details")
+    rows_raw = extraction_raw.get("amortization_schedule")
+    if not isinstance(loan_details_raw, dict) or not isinstance(rows_raw, list):
+        raise LoanAnalysisError("Stored extraction is missing loan_details or amortization_schedule")
+
+    try:
+        return LoanExtraction(
+            loan_details=LoanTermsExtracted.model_validate(loan_details_raw),
+            amortization_schedule=_normalize_amortization_rows(rows_raw),
+        )
+    except ValidationError as exc:
+        raise LoanAnalysisError("Stored extraction did not match expected schema") from exc
+
+
+def recompute_loan_analysis(document_data: dict[str, Any]) -> LoanAnalysisResult:
+    analysis_raw = document_data.get("analysis")
+    if not isinstance(analysis_raw, dict):
+        raise LoanAnalysisError("Missing analysis on loan account")
+
+    extraction = _parse_stored_extraction(analysis_raw)
+    monthly_due_date = document_data.get("monthlyDueDate", 1)
+    if not isinstance(monthly_due_date, int):
+        try:
+            monthly_due_date = int(monthly_due_date)
+        except (TypeError, ValueError):
+            monthly_due_date = 1
+
+    current_month_emi_paid = bool(document_data.get("currentMonthEmiPaid", False))
+    confirmations = _parse_installment_confirmations(
+        document_data.get("installmentConfirmations")
+    )
+
+    computed = _calculate_metrics(
+        extraction,
+        monthly_due_date=monthly_due_date,
+        current_month_emi_paid=current_month_emi_paid,
+        installment_confirmations=confirmations,
+    )
+
+    processing_metadata = analysis_raw.get("processing_metadata")
+    raw_model_output = analysis_raw.get("raw_model_output")
+
+    return LoanAnalysisResult(
+        extraction=extraction,
+        computed=computed,
+        processing_metadata=(
+            GeminiProcessingMetadata.model_validate(processing_metadata)
+            if isinstance(processing_metadata, dict)
+            else None
+        ),
+        raw_model_output=raw_model_output if isinstance(raw_model_output, dict) else None,
+    )
+
+
+def refresh_document_computed(document_data: dict[str, Any]) -> dict[str, Any]:
+    analysis_result = recompute_loan_analysis(document_data)
+    analysis_raw = document_data.get("analysis")
+    if not isinstance(analysis_raw, dict):
+        analysis_raw = {}
+        document_data["analysis"] = analysis_raw
+
+    analysis_raw["computed"] = analysis_result.computed.model_dump(mode="json")
+    return document_data
 
 
 async def read_pdf_upload(

@@ -57,6 +57,13 @@ export type LoanTermsExtracted = {
   notes?: string | null;
 };
 
+export type InstallmentConfirmations = Record<string, boolean>;
+
+export type ConfirmInstallmentPaymentPayload = {
+  installmentNumber: number;
+  paid: boolean;
+};
+
 export type AmortizationScheduleRow = {
   installment_number?: number;
   due_date?: string;
@@ -75,6 +82,7 @@ export type LoanAccountDetailsResponse = {
     accountName?: string;
     monthlyDueDate?: number;
     currentMonthEmiPaid?: boolean;
+    installmentConfirmations?: InstallmentConfirmations;
     status?: string;
     analysis?: {
       computed?: LoanAnalysisComputed;

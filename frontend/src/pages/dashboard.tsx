@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { IconButton } from "@radix-ui/themes";
+import { Pencil } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
+  confirmInstallmentPayment,
   getLoanAccounts,
   getLoanAccountById,
 } from "../../apis/loan-account-apis";
+import { notify } from "@src/components/app-toast";
+import { EmiPaymentDialog } from "@src/components/emi-payment-dialog";
 import { Button } from "@src/ui/button.tsx";
 import {
   formatCurrency,
@@ -11,6 +16,11 @@ import {
   safeDate,
   toNumber,
 } from "@src/utils/loan-formatters";
+import {
+  findPromptableInstallment,
+  hasInstallmentConfirmation,
+  isInstallmentPaidByCount,
+} from "@src/utils/installment-payment";
 import { LoanBalanceAreaChart } from "@src/components/loan-charts/loan-balance-area-chart";
 import { PaidBreakdownDonutChart } from "@src/components/loan-charts/paid-breakdown-donut-chart";
 import { PaidVsRemainingBarChart } from "@src/components/loan-charts/paid-vs-remaining-bar-chart";
@@ -21,6 +31,14 @@ import type {
 } from "../types/loan-types";
 
 type ScheduleFilter = "all" | "paid" | "future";
+type DialogSource = "auto" | "manual";
+
+type DialogInstallment = {
+  installmentNumber: number;
+  dueDate: string;
+  emiAmount: number;
+  taxAmount: number;
+};
 
 export function Dashboard() {
   const navigate = useNavigate();
@@ -32,6 +50,17 @@ export function Dashboard() {
     null
   );
   const [scheduleFilter, setScheduleFilter] = useState<ScheduleFilter>("all");
+  const [dialogInstallment, setDialogInstallment] =
+    useState<DialogInstallment | null>(null);
+  const [dialogSource, setDialogSource] = useState<DialogSource>("manual");
+  const [savingPayment, setSavingPayment] = useState(false);
+  const [autoPromptChecked, setAutoPromptChecked] = useState(false);
+
+  const loadAccount = useCallback(async (accountId: string) => {
+    const detailResponse = await getLoanAccountById(accountId);
+    setAccount(detailResponse);
+    return detailResponse;
+  }, []);
 
   useEffect(() => {
     if (!id) {
@@ -73,9 +102,9 @@ export function Dashboard() {
       setError(null);
       setShowNoAccountsState(false);
       try {
-        const detailResponse = await getLoanAccountById(id);
+        await loadAccount(id);
         if (mounted) {
-          setAccount(detailResponse);
+          setAutoPromptChecked(false);
         }
       } catch (cause: unknown) {
         if (!mounted) return;
@@ -93,7 +122,9 @@ export function Dashboard() {
     return () => {
       mounted = false;
     };
-  }, [id, navigate]);
+  }, [id, loadAccount, navigate]);
+
+  const installmentConfirmations = account?.data.installmentConfirmations;
 
   const computed = (account?.data.analysis?.computed ??
     {}) as LoanAnalysisComputed;
@@ -211,12 +242,74 @@ export function Dashboard() {
   const filteredSchedule = useMemo(() => {
     if (scheduleFilter === "all") return schedule;
     return schedule.filter((row) => {
-      const isPaid =
-        toNumber(row.installment_number) > 0 &&
-        toNumber(row.installment_number) <= paidInstallments;
+      const isPaid = isInstallmentPaidByCount(row, paidInstallments);
       return scheduleFilter === "paid" ? isPaid : !isPaid;
     });
   }, [schedule, scheduleFilter, paidInstallments]);
+
+  const openDialogForRow = useCallback(
+    (row: AmortizationScheduleRow, source: DialogSource) => {
+      const installmentNumber =
+        toNumber(row.installment_number) || schedule.indexOf(row) + 1;
+      setDialogInstallment({
+        installmentNumber,
+        dueDate: String(row.due_date ?? ""),
+        emiAmount: toNumber(row.emi_amount),
+        taxAmount: toNumber(row.tax_component),
+      });
+      setDialogSource(source);
+    },
+    [schedule]
+  );
+
+  const handleConfirmPayment = useCallback(
+    async (paid: boolean) => {
+      if (!id || !dialogInstallment) return;
+      setSavingPayment(true);
+      try {
+        const updated = await confirmInstallmentPayment(id, {
+          installmentNumber: dialogInstallment.installmentNumber,
+          paid,
+        });
+        setAccount(updated);
+        setDialogInstallment(null);
+        notify.success(
+          paid ? "EMI marked as paid" : "EMI marked as not paid",
+          `Installment #${dialogInstallment.installmentNumber} updated.`
+        );
+      } catch (cause: unknown) {
+        const message =
+          cause instanceof Error
+            ? cause.message
+            : "Could not update installment payment.";
+        notify.error("Update failed", message);
+      } finally {
+        setSavingPayment(false);
+      }
+    },
+    [dialogInstallment, id]
+  );
+
+  useEffect(() => {
+    if (loading || !account || autoPromptChecked || dialogInstallment) return;
+
+    const promptable = findPromptableInstallment(
+      schedule,
+      installmentConfirmations
+    );
+    setAutoPromptChecked(true);
+    if (promptable) {
+      openDialogForRow(promptable, "auto");
+    }
+  }, [
+    account,
+    autoPromptChecked,
+    dialogInstallment,
+    installmentConfirmations,
+    loading,
+    openDialogForRow,
+    schedule,
+  ]);
 
   if (loading) {
     return (
@@ -489,15 +582,21 @@ export function Dashboard() {
                   <th className="px-3 py-2 whitespace-nowrap">Total You Pay</th>
                   <th className="px-3 py-2 whitespace-nowrap">Balance After</th>
                   <th className="px-3 py-2 whitespace-nowrap">Status</th>
+                  <th className="px-3 py-2 whitespace-nowrap">Edit</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredSchedule.map((row, idx) => {
                   const installmentNo =
                     toNumber(row.installment_number) || idx + 1;
-                  const isPaid =
-                    toNumber(row.installment_number) > 0 &&
-                    toNumber(row.installment_number) <= paidInstallments;
+                  const isPaid = isInstallmentPaidByCount(
+                    row,
+                    paidInstallments
+                  );
+                  const isManual = hasInstallmentConfirmation(
+                    installmentConfirmations,
+                    installmentNo
+                  );
                   const emiAmt = toNumber(row.emi_amount);
                   const taxAmt = toNumber(row.tax_component);
                   const totalPay = emiAmt + taxAmt;
@@ -531,7 +630,7 @@ export function Dashboard() {
                       <td className="px-3 py-2">
                         {formatCurrency(toNumber(row.balance_after_payment))}
                       </td>
-                      <td className="rounded-r-xl px-3 py-2">
+                      <td className="px-3 py-2">
                         <span
                           className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${
                             isPaid
@@ -540,7 +639,19 @@ export function Dashboard() {
                           }`}
                         >
                           {isPaid ? "Paid" : "Future"}
+                          {isManual ? " · Manual" : ""}
                         </span>
+                      </td>
+                      <td className="rounded-r-xl px-3 py-2">
+                        <IconButton
+                          size="1"
+                          variant="ghost"
+                          color="gray"
+                          aria-label={`Edit payment status for installment ${installmentNo}`}
+                          onClick={() => openDialogForRow(row, "manual")}
+                        >
+                          <Pencil size={14} />
+                        </IconButton>
                       </td>
                     </tr>
                   );
@@ -556,6 +667,24 @@ export function Dashboard() {
           </div>
         </article>
       </div>
+
+      {dialogInstallment ? (
+        <EmiPaymentDialog
+          open={Boolean(dialogInstallment)}
+          onOpenChange={(open) => {
+            if (!open && dialogSource === "manual") {
+              setDialogInstallment(null);
+            }
+          }}
+          installmentNumber={dialogInstallment.installmentNumber}
+          dueDate={dialogInstallment.dueDate}
+          emiAmount={dialogInstallment.emiAmount}
+          taxAmount={dialogInstallment.taxAmount}
+          loading={savingPayment}
+          requireAnswer={dialogSource === "auto"}
+          onConfirm={handleConfirmPayment}
+        />
+      ) : null}
     </section>
   );
 }

@@ -87,6 +87,11 @@ class LoanAnalysisResult(BaseModel):
     raw_model_output: dict[str, Any] | None = None
 
 
+class InstallmentPaymentUpdateRequest(BaseModel):
+    installment_number: int = Field(ge=1)
+    paid: bool
+
+
 class LoanAccountDocument(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -94,6 +99,9 @@ class LoanAccountDocument(BaseModel):
     account_name: str = Field(alias="accountName", min_length=1)
     monthly_due_date: int = Field(alias="monthlyDueDate", ge=1, le=31)
     current_month_emi_paid: bool = Field(alias="currentMonthEmiPaid", default=False)
+    installment_confirmations: dict[str, bool] = Field(
+        default_factory=dict, alias="installmentConfirmations"
+    )
     amortization_schedule_file: UploadedFileMeta = Field(alias="amortizationScheduleFile")
     terms_conditions_file: UploadedFileMeta | None = Field(
         default=None, alias="termsConditionsFile"
